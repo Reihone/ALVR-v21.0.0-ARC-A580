@@ -1,0 +1,75 @@
+﻿diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp
+index 54a564a..b8effa4 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp
+@@ -181,6 +181,8 @@ void VideoEncoderVPL::InitVplEncode() {
+     m_vplEncodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+     m_vplEncodeParams.mfx.LowPower = MFX_CODINGOPTION_ON;
+     m_vplEncodeParams.AsyncDepth = 1;
++    m_vplEncodeParams.mfx.GopRefDist = 1; // Disable B-frames to avoid decoder buffering latency
++    m_vplEncodeParams.mfx.NumRefFrame = 1;
+     m_vplEncodeParams.mfx.CodecId = m_vplCodec;
+     m_vplEncodeParams.mfx.CodecProfile = m_vplCodecProfile;
+     m_vplEncodeParams.mfx.TargetUsage = m_vplQualityPreset;
+@@ -214,14 +216,14 @@ void VideoEncoderVPL::InitVplEncode() {
+ }
+ 
+ mfxFrameSurface1* VideoEncoderVPL::VplImportTexture(ID3D11Texture2D* texture) {
+-    m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
++    m_pD3DRender->GetContext()->CopyResource(m_transferTex.Get(), texture);
+ 
+     mfxSurfaceD3D11Tex2D extSurfD3D11 = {};
+     extSurfD3D11.SurfaceInterface.Header.SurfaceType = MFX_SURFACE_TYPE_D3D11_TEX2D;
+     extSurfD3D11.SurfaceInterface.Header.SurfaceFlags
+         = MFX_SURFACE_FLAG_IMPORT_SHARED | MFX_SURFACE_FLAG_IMPORT_COPY;
+     extSurfD3D11.SurfaceInterface.Header.StructSize = sizeof(mfxSurfaceD3D11Tex2D);
+-    extSurfD3D11.texture2D = m_transferTex.p;
++    extSurfD3D11.texture2D = m_transferTex.Get();
+ 
+     mfxFrameSurface1* encSurface = nullptr;
+     VPL_VERIFY(m_vplMemoryInterface->ImportFrameSurface(
+@@ -301,13 +303,17 @@ void VideoEncoderVPL::ChooseParams() {
+     }
+ 
+     if (s->m_use10bitEncoder) {
+-        switch (m_codec) {
+-        case ALVR_CODEC_H264:
+-            m_vplCodecProfile = MFX_PROFILE_AVC_HIGH10;
+-            break;
+-        case ALVR_CODEC_HEVC:
+-            m_vplCodecProfile = MFX_PROFILE_HEVC_MAIN10;
+-            break;
++        if (s->m_enableHdr) {
++            switch (m_codec) {
++            case ALVR_CODEC_H264:
++                m_vplCodecProfile = MFX_PROFILE_AVC_HIGH10;
++                break;
++            case ALVR_CODEC_HEVC:
++                m_vplCodecProfile = MFX_PROFILE_HEVC_MAIN10;
++                break;
++            }
++        } else {
++            VPL_WARN("10-bit encoding requires HDR enabled (P010) on VPL; falling back to 8-bit");
+         }
+     }
+ 
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h
+index ade6f40..b65e9c2 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h
+@@ -2,7 +2,7 @@
+ 
+ #include "VideoEncoder.h"
+ #include "shared/d3drender.h"
+-#include <atlbase.h>
++#include <wrl/client.h>
+ #include <d3d11.h>
+ #include <dxgi.h>
+ #include <vector>
+@@ -60,5 +60,5 @@ private:
+     mfxSession m_vplSession = nullptr;
+     mfxBitstream m_vplBitstream = {};
+     mfxMemoryInterface* m_vplMemoryInterface = nullptr;
+-    CComPtr<ID3D11Texture2D> m_transferTex;
++    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_transferTex;
+ };

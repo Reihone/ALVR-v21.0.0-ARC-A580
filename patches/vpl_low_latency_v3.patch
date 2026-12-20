@@ -1,0 +1,248 @@
+﻿diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp
+index 54a564a..7ee43d5 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.cpp
+@@ -72,14 +72,38 @@ void VideoEncoderVPL::Transmit(
+ 
+     auto dynParams = GetDynamicEncoderParams();
+     if (dynParams.updated) {
+-        m_vplEncodeParams.mfx.TargetKbps = dynParams.bitrate_bps / 1000;
+-        MFXVideoENCODE_Reset(m_vplSession, &m_vplEncodeParams);
++        mfxU32 kbps = dynParams.bitrate_bps / 1000;
++        if (kbps < 1000)
++            kbps = 1000;
++        mfxU16 mult = 1;
++        mfxU32 scaled = kbps;
++        while (scaled > 65535) {
++            mult *= 2;
++            scaled = (kbps + mult - 1) / mult;
++        }
++        m_vplEncodeParams.mfx.BRCParamMultiplier = mult;
++        m_vplEncodeParams.mfx.TargetKbps = static_cast<mfxU16>(scaled);
++        if (m_vplRateControlMode == MFX_RATECONTROL_CBR) {
++            m_vplEncodeParams.mfx.MaxKbps = static_cast<mfxU16>(scaled);
++        }
++        mfxStatus resetSts = MFXVideoENCODE_Reset(m_vplSession, &m_vplEncodeParams);
++        if (resetSts < MFX_ERR_NONE) {
++            VPL_WARN("MFXVideoENCODE_Reset failed (%d) for %u kbps (mult=%u)", resetSts, kbps, mult);
++        } else {
++            VPL_INFO(
++                "bitrate updated: %u kbps (TargetKbps=%u, BRCParamMultiplier=%u)",
++                kbps,
++                m_vplEncodeParams.mfx.TargetKbps,
++                m_vplEncodeParams.mfx.BRCParamMultiplier
++            );
++        }
+     }
+ 
+     auto encSurface = VplImportTexture(pTexture);
+ 
+     mfxEncodeCtrl encodeCtrl = {};
+-    encodeCtrl.FrameType = insertIDR ? MFX_FRAMETYPE_IDR : 0;
++    encodeCtrl.FrameType
++        = insertIDR ? (MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF | MFX_FRAMETYPE_IDR) : 0;
+ 
+     mfxStatus sts = MFX_ERR_NONE;
+     mfxSyncPoint syncp = {};
+@@ -181,9 +205,12 @@ void VideoEncoderVPL::InitVplEncode() {
+     m_vplEncodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+     m_vplEncodeParams.mfx.LowPower = MFX_CODINGOPTION_ON;
+     m_vplEncodeParams.AsyncDepth = 1;
++    m_vplEncodeParams.mfx.GopRefDist = 1; // Disable B-frames to avoid decoder buffering latency
++    m_vplEncodeParams.mfx.NumRefFrame = 1;
+     m_vplEncodeParams.mfx.CodecId = m_vplCodec;
+     m_vplEncodeParams.mfx.CodecProfile = m_vplCodecProfile;
+     m_vplEncodeParams.mfx.TargetUsage = m_vplQualityPreset;
++    m_vplEncodeParams.mfx.BRCParamMultiplier = 1;
+     m_vplEncodeParams.mfx.TargetKbps = m_bitrateInMBits * 1000;
+     m_vplEncodeParams.mfx.RateControlMethod = m_vplRateControlMode;
+     m_vplEncodeParams.mfx.FrameInfo.FrameRateExtN = m_refreshRate;
+@@ -195,6 +222,31 @@ void VideoEncoderVPL::InitVplEncode() {
+     m_vplEncodeParams.mfx.FrameInfo.Width = ALIGN16(m_renderWidth);
+     m_vplEncodeParams.mfx.FrameInfo.Height = ALIGN16(m_renderHeight);
+ 
++    m_extCO = {};
++    m_extCO.Header.BufferId = MFX_EXTBUFF_CODING_OPTION;
++    m_extCO.Header.BufferSz = sizeof(m_extCO);
++    m_extCO.MaxDecFrameBuffering = 1;
++    m_extCO.PicTimingSEI = MFX_CODINGOPTION_OFF;
++    m_extCO.NalHrdConformance = MFX_CODINGOPTION_OFF;
++
++    m_extCO2 = {};
++    m_extCO2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
++    m_extCO2.Header.BufferSz = sizeof(m_extCO2);
++    m_extCO2.BRefType = MFX_B_REF_OFF;
++    m_extCO2.LookAheadDepth = 0;
++    m_extCO2.RepeatPPS = MFX_CODINGOPTION_ON;
++
++    m_extCO3 = {};
++    m_extCO3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
++    m_extCO3.Header.BufferSz = sizeof(m_extCO3);
++    m_extCO3.LowDelayHrd = MFX_CODINGOPTION_ON;
++
++    m_extParams[0] = reinterpret_cast<mfxExtBuffer*>(&m_extCO);
++    m_extParams[1] = reinterpret_cast<mfxExtBuffer*>(&m_extCO2);
++    m_extParams[2] = reinterpret_cast<mfxExtBuffer*>(&m_extCO3);
++    m_vplEncodeParams.ExtParam = m_extParams;
++    m_vplEncodeParams.NumExtParam = 3;
++
+     mfxStatus sts = MFXVideoENCODE_Query(m_vplSession, &m_vplEncodeParams, &m_vplEncodeParams);
+     switch (sts) {
+     case MFX_WRN_INCOMPATIBLE_VIDEO_PARAM:
+@@ -211,25 +263,75 @@ void VideoEncoderVPL::InitVplEncode() {
+ 
+     // Initialize ENCODE
+     VPL_VERIFY(MFXVideoENCODE_Init(m_vplSession, &m_vplEncodeParams));
++
++    VPL_INFO(
++        "initialized: %dx%d @ %uHz, codec=%u, profile=%u, fourcc=%u, chroma=%u, TU=%u, "
++        "GopRefDist=%u, NumRef=%u, MaxDecBuf=%u, LowPower=%u, AsyncDepth=%u, LowDelayHrd=%u",
++        m_vplEncodeParams.mfx.FrameInfo.CropW,
++        m_vplEncodeParams.mfx.FrameInfo.CropH,
++        m_vplEncodeParams.mfx.FrameInfo.FrameRateExtN,
++        m_vplEncodeParams.mfx.CodecId,
++        m_vplEncodeParams.mfx.CodecProfile,
++        m_vplEncodeParams.mfx.FrameInfo.FourCC,
++        m_vplEncodeParams.mfx.FrameInfo.ChromaFormat,
++        m_vplEncodeParams.mfx.TargetUsage,
++        m_vplEncodeParams.mfx.GopRefDist,
++        m_vplEncodeParams.mfx.NumRefFrame,
++        m_extCO.MaxDecFrameBuffering,
++        m_vplEncodeParams.mfx.LowPower,
++        m_vplEncodeParams.AsyncDepth,
++        m_extCO3.LowDelayHrd
++    );
+ }
+ 
+ mfxFrameSurface1* VideoEncoderVPL::VplImportTexture(ID3D11Texture2D* texture) {
+-    m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
++    if (m_tryDirectImport) {
++        mfxSurfaceD3D11Tex2D directSurf = {};
++        directSurf.SurfaceInterface.Header.SurfaceType = MFX_SURFACE_TYPE_D3D11_TEX2D;
++        directSurf.SurfaceInterface.Header.SurfaceFlags = MFX_SURFACE_FLAG_IMPORT_SHARED;
++        directSurf.SurfaceInterface.Header.StructSize = sizeof(mfxSurfaceD3D11Tex2D);
++        directSurf.texture2D = texture;
++
++        mfxFrameSurface1* encSurface = nullptr;
++        mfxStatus sts = m_vplMemoryInterface->ImportFrameSurface(
++            m_vplMemoryInterface,
++            MFX_SURFACE_COMPONENT_ENCODE,
++            &directSurf.SurfaceInterface.Header,
++            &encSurface
++        );
++        if (sts == MFX_ERR_NONE && encSurface != nullptr) {
++            return encSurface;
++        }
++        VPL_WARN("direct shared import failed (%d), falling back to single-copy import", sts);
++        m_tryDirectImport = false;
++    }
+ 
++    // Fallback: single-copy import directly from source texture (skips redundant CopyResource)
+     mfxSurfaceD3D11Tex2D extSurfD3D11 = {};
+     extSurfD3D11.SurfaceInterface.Header.SurfaceType = MFX_SURFACE_TYPE_D3D11_TEX2D;
+-    extSurfD3D11.SurfaceInterface.Header.SurfaceFlags
+-        = MFX_SURFACE_FLAG_IMPORT_SHARED | MFX_SURFACE_FLAG_IMPORT_COPY;
++    extSurfD3D11.SurfaceInterface.Header.SurfaceFlags = MFX_SURFACE_FLAG_IMPORT_COPY;
+     extSurfD3D11.SurfaceInterface.Header.StructSize = sizeof(mfxSurfaceD3D11Tex2D);
+-    extSurfD3D11.texture2D = m_transferTex.p;
++    extSurfD3D11.texture2D = texture;
+ 
+     mfxFrameSurface1* encSurface = nullptr;
+-    VPL_VERIFY(m_vplMemoryInterface->ImportFrameSurface(
++    mfxStatus sts = m_vplMemoryInterface->ImportFrameSurface(
+         m_vplMemoryInterface,
+         MFX_SURFACE_COMPONENT_ENCODE,
+         &extSurfD3D11.SurfaceInterface.Header,
+         &encSurface
+-    ));
++    );
++    if (sts != MFX_ERR_NONE) {
++        m_pD3DRender->GetContext()->CopyResource(m_transferTex.Get(), texture);
++        extSurfD3D11.SurfaceInterface.Header.SurfaceFlags
++            = MFX_SURFACE_FLAG_IMPORT_SHARED | MFX_SURFACE_FLAG_IMPORT_COPY;
++        extSurfD3D11.texture2D = m_transferTex.Get();
++        VPL_VERIFY(m_vplMemoryInterface->ImportFrameSurface(
++            m_vplMemoryInterface,
++            MFX_SURFACE_COMPONENT_ENCODE,
++            &extSurfD3D11.SurfaceInterface.Header,
++            &encSurface
++        ));
++    }
+ 
+     return encSurface;
+ }
+@@ -240,19 +342,6 @@ void VideoEncoderVPL::ChooseParams() {
+     m_refreshRate = s->m_refreshRate;
+     m_codec = s->m_codec;
+ 
+-    // h264 encoding is currently broken due to an encoding
+-    // error when forcing the idr frame type:
+-    //
+-    // mfxEncodeCtrl encodeCtrl = {};
+-    // encodeCtrl.FrameType = MFX_FRAMETYPE_IDR;
+-    //
+-    // Results in error -15 (MFX_ERR_INVALID_VIDEO_PARAM)
+-    // when encoding a frame.
+-    if (m_codec == ALVR_CODEC_H264) {
+-        VPL_WARN("h264 codec currently unsupported, forcing HEVC");
+-        m_codec = ALVR_CODEC_HEVC;
+-    }
+-
+     if (s->m_enableHdr) {
+         if (s->m_use10bitEncoder) {
+             m_dxColorFormat = DXGI_FORMAT_P010;
+@@ -301,13 +390,17 @@ void VideoEncoderVPL::ChooseParams() {
+     }
+ 
+     if (s->m_use10bitEncoder) {
+-        switch (m_codec) {
+-        case ALVR_CODEC_H264:
+-            m_vplCodecProfile = MFX_PROFILE_AVC_HIGH10;
+-            break;
+-        case ALVR_CODEC_HEVC:
+-            m_vplCodecProfile = MFX_PROFILE_HEVC_MAIN10;
+-            break;
++        if (s->m_enableHdr) {
++            switch (m_codec) {
++            case ALVR_CODEC_H264:
++                m_vplCodecProfile = MFX_PROFILE_AVC_HIGH10;
++                break;
++            case ALVR_CODEC_HEVC:
++                m_vplCodecProfile = MFX_PROFILE_HEVC_MAIN10;
++                break;
++            }
++        } else {
++            VPL_WARN("10-bit encoding requires HDR enabled (P010) on VPL; falling back to 8-bit");
+         }
+     }
+ 
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h
+index ade6f40..c03e063 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderVPL.h
+@@ -2,7 +2,7 @@
+ 
+ #include "VideoEncoder.h"
+ #include "shared/d3drender.h"
+-#include <atlbase.h>
++#include <wrl/client.h>
+ #include <d3d11.h>
+ #include <dxgi.h>
+ #include <vector>
+@@ -55,10 +55,15 @@ private:
+     mfxU32 m_vplRateControlMode;
+     DXGI_FORMAT m_dxColorFormat;
+     mfxVideoParam m_vplEncodeParams = {};
++    mfxExtCodingOption m_extCO = {};
++    mfxExtCodingOption2 m_extCO2 = {};
++    mfxExtCodingOption3 m_extCO3 = {};
++    mfxExtBuffer* m_extParams[3] = {};
++    bool m_tryDirectImport = true;
+ 
+     mfxLoader m_vplLoader = nullptr;
+     mfxSession m_vplSession = nullptr;
+     mfxBitstream m_vplBitstream = {};
+     mfxMemoryInterface* m_vplMemoryInterface = nullptr;
+-    CComPtr<ID3D11Texture2D> m_transferTex;
++    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_transferTex;
+ };
