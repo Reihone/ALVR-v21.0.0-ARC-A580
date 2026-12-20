@@ -1,3 +1,5 @@
+**[Русский](README.ru.md)** | **English**
+
 # ALVR v21.0.0 ARC A580 — Experimental Intel oneVPL Patches
 
 Community test builds and `.patch` files for **Intel Arc A580** (Windows, oneVPL) based on [`alvr-org/ALVR`](https://github.com/alvr-org/ALVR) **`v21.0.0-dev17+nightly.2026.12.20`** (commit `a9abb6c`).
